@@ -110,7 +110,9 @@ proc init*(rdb: var RdbInst, opts: DbOptions, baseDb: RocksDbInstanceRef) =
   rdb.rdbPrintStats = opts.rdbPrintStats
   rdb.threadSafeCaches = opts.threadSafeCaches
 
-  rdb.vtxCol = baseDb.db.getColFamily($VtxCF).valueOr:
+  rdb.vtxCol = baseDb.db.getColFamily(
+    $(if baseDb.legacyVtxOrder: LegacyVtxCF else: VtxCF)
+  ).valueOr:
     raiseAssert "Cannot initialise VtxCF descriptor: " & error
 
 proc close*(rdb: var RdbInst, wipe: bool) =

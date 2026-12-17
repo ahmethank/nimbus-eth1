@@ -11,7 +11,7 @@
 {.push raises: [].}
 
 import
-  std/[os, sequtils, strutils],
+  std/[os, sequtils],
   chronicles,
   rocksdb,
   rocksdb/lib/librocksdb,
@@ -61,8 +61,6 @@ proc toDbOpts*(opts: DbOptions): DbOptionsRef =
   # https://github.com/facebook/rocksdb/wiki/Subcompaction
   dbOpts.maxSubcompactions = dbOpts.maxBackgroundJobs
   dbOpts
-
-const LegacyVtxKeyOrder = "does not match existing comparator leveldb.BytewiseComparator"
 
 proc vtxKeyCompare(
     state: pointer, a: cstring, aLen: csize_t, b: cstring, bLen: csize_t
@@ -206,8 +204,8 @@ proc toCfOpts*(
 # Public constructor
 # ------------------------------------------------------------------------------
 
-proc openInstance(
-    basePath: string, opts: DbOptions, wipe, vtxKeyOrder: bool
+proc openInstance*(
+    basePath: string, opts: DbOptions, wipe: bool, vtxCFs: openArray[AristoCFs]
 ): Result[RocksDbInstanceRef, string] =
   let
     cache =
@@ -227,13 +225,13 @@ proc openInstance(
       else:
         nil
     dbOpts = opts.toDbOpts()
-    acfOpts = opts.toCfOpts(cache, true, vtxKeyOrder)
     # The KVT is is not bulk-flushed so we have to use a skiplist memtable for
     # it
     kcfOpts = opts.toCfOpts(cache, false)
 
     cfDescs =
-      @[($AristoCFs.VtxCF, acfOpts)] & KvtCFs.items().toSeq().mapIt(($it, kcfOpts))
+      vtxCFs.mapIt(($it, opts.toCfOpts(cache, true, it == VtxCF))) &
+      KvtCFs.items().toSeq().mapIt(($it, kcfOpts))
   RocksDbInstanceRef.open(basePath, dbOpts, cfDescs, wipe)
 
 proc newRocksDbCoreDbRef*(basePath: string, opts: DbOptions, wipe = false): CoreDbRef =
@@ -245,12 +243,23 @@ proc newRocksDbCoreDbRef*(basePath: string, opts: DbOptions, wipe = false): Core
 
   # Legacy support: adm CF, if it exists
   let
-    baseDb = openInstance(basePath, opts, wipe, true).valueOr:
-      if LegacyVtxKeyOrder notin error:
-        raiseAssert "Open database from " & basePath & ": " & error
-      info "Using legacy vertex key order", path = basePath
-      openInstance(basePath, opts, false, false).expect("Open database from " & basePath)
+    cfs =
+      if wipe:
+        newSeq[string]()
+      else:
+        basePath.columnFamilies().expect("Column families of " & basePath)
+    legacy = $LegacyVtxCF in cfs
+  if legacy and $VtxCF in cfs:
+    raiseAssert "Unfinished vertex order migration in " & basePath
+  if legacy:
+    info "Using legacy vertex key order", path = basePath
 
+  let
+    baseDb = openInstance(basePath, opts, wipe, [if legacy: LegacyVtxCF else: VtxCF])
+      .expect("Open database from " & basePath)
+  baseDb.legacyVtxOrder = legacy
+
+  let
     adb = AristoDbRef.init(opts, baseDb).valueOr:
       raiseAssert "Could not initialize aristo: " & $error
     kdb = KvtDbRef.init(opts, baseDb)
