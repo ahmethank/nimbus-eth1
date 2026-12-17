@@ -11,9 +11,10 @@
 {.push raises: [].}
 
 import
-  std/[os, sequtils],
+  std/[os, sequtils, strutils],
   chronicles,
   rocksdb,
+  rocksdb/lib/librocksdb,
   results,
   ../../aristo/aristo_init/[rocks_db as use_ari, persistent],
   ../../kvt/kvt_init/[rocks_db as use_kvt, persistent],
@@ -61,7 +62,47 @@ proc toDbOpts*(opts: DbOptions): DbOptionsRef =
   dbOpts.maxSubcompactions = dbOpts.maxBackgroundJobs
   dbOpts
 
-proc toCfOpts*(opts: DbOptions, cache: CacheRef, bulk: bool): ColFamilyOptionsRef =
+const LegacyVtxKeyOrder = "does not match existing comparator leveldb.BytewiseComparator"
+
+proc vtxKeyCompare(
+    state: pointer, a: cstring, aLen: csize_t, b: cstring, bLen: csize_t
+): cint {.cdecl, gcsafe, raises: [].} =
+  let
+    x = cast[ptr UncheckedArray[byte]](a)
+    y = cast[ptr UncheckedArray[byte]](b)
+    xLen = int(aLen)
+    yLen = int(bLen)
+  if xLen == 0 or yLen == 0:
+    return cint(cmp(xLen, yLen))
+  if x[0] != y[0]:
+    return cint(cmp(x[0], y[0]))
+  let
+    xRoot = min(xLen, int(x[0]) + 1)
+    yRoot = min(yLen, int(y[0]) + 1)
+  for i in 1 ..< min(xRoot, yRoot):
+    if x[i] != y[i]:
+      return cint(cmp(x[i], y[i]))
+  if xRoot != yRoot:
+    return cint(cmp(xRoot, yRoot))
+  if xLen != yLen:
+    return cint(cmp(xLen, yLen))
+  for i in xRoot ..< xLen:
+    if x[i] != y[i]:
+      return cint(cmp(x[i], y[i]))
+  0
+
+proc vtxKeyName(state: pointer): cstring {.cdecl, gcsafe, raises: [].} =
+  "nimbus.VertexKeyOrder"
+
+proc vtxKeyDestroy(state: pointer) {.cdecl, gcsafe, raises: [].} =
+  discard
+
+let vtxKeyComparator =
+  rocksdb_comparator_create(nil, vtxKeyDestroy, vtxKeyCompare, vtxKeyName)
+
+proc toCfOpts*(
+    opts: DbOptions, cache: CacheRef, bulk: bool, vtxKeyOrder = true
+): ColFamilyOptionsRef =
   let tableOpts = defaultTableOptions(autoClose = true)
   # This bloom filter helps avoid having to read multiple SST files when looking
   # for a value.
@@ -156,20 +197,18 @@ proc toCfOpts*(opts: DbOptions, cache: CacheRef, bulk: bool): ColFamilyOptionsRe
   cfOpts.ttl = 0
   cfOpts.periodicCompactionSeconds = 0
 
+  if bulk and vtxKeyOrder:
+    rocksdb_options_set_comparator(cfOpts.cPtr, vtxKeyComparator)
+
   cfOpts
 
 # ------------------------------------------------------------------------------
 # Public constructor
 # ------------------------------------------------------------------------------
 
-proc newRocksDbCoreDbRef*(basePath: string, opts: DbOptions, wipe = false): CoreDbRef =
-  # Single rocksdb database with separate column families for mpt/kvt
-
-  # The same column family options are used for all column families meaning that
-  # the options are a compromise between the various write and access patterns
-  # of what's stored in there - there's room for improvement here!
-
-  # Legacy support: adm CF, if it exists
+proc openInstance(
+    basePath: string, opts: DbOptions, wipe, vtxKeyOrder: bool
+): Result[RocksDbInstanceRef, string] =
   let
     cache =
       if opts.blockCacheSize > 0:
@@ -188,16 +227,29 @@ proc newRocksDbCoreDbRef*(basePath: string, opts: DbOptions, wipe = false): Core
       else:
         nil
     dbOpts = opts.toDbOpts()
-    acfOpts = opts.toCfOpts(cache, true)
+    acfOpts = opts.toCfOpts(cache, true, vtxKeyOrder)
     # The KVT is is not bulk-flushed so we have to use a skiplist memtable for
     # it
     kcfOpts = opts.toCfOpts(cache, false)
 
     cfDescs =
       @[($AristoCFs.VtxCF, acfOpts)] & KvtCFs.items().toSeq().mapIt(($it, kcfOpts))
-    baseDb = RocksDbInstanceRef.open(basePath, dbOpts, cfDescs, wipe).expect(
-        "Open database from " & basePath
-      )
+  RocksDbInstanceRef.open(basePath, dbOpts, cfDescs, wipe)
+
+proc newRocksDbCoreDbRef*(basePath: string, opts: DbOptions, wipe = false): CoreDbRef =
+  # Single rocksdb database with separate column families for mpt/kvt
+
+  # The same column family options are used for all column families meaning that
+  # the options are a compromise between the various write and access patterns
+  # of what's stored in there - there's room for improvement here!
+
+  # Legacy support: adm CF, if it exists
+  let
+    baseDb = openInstance(basePath, opts, wipe, true).valueOr:
+      if LegacyVtxKeyOrder notin error:
+        raiseAssert "Open database from " & basePath & ": " & error
+      info "Using legacy vertex key order", path = basePath
+      openInstance(basePath, opts, false, false).expect("Open database from " & basePath)
 
     adb = AristoDbRef.init(opts, baseDb).valueOr:
       raiseAssert "Could not initialize aristo: " & $error
